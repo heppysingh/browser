@@ -7,6 +7,7 @@
 #include <wpe/wpe-platform.h>
 #include <wpe/headless/wpe-headless.h>
 #include <epoxy/egl.h>
+#include <epoxy/gl.h>
 #include <glib-unix.h>
 #include <algorithm>
 #include <cctype>
@@ -16,14 +17,131 @@
 #include <fcntl.h>
 #include <memory>
 #include <string>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 using namespace recovery_ui2::web;
+enum class RenderMode { kHardwareZink, kSoftwareMesa, kSoftwareCairo };
+static RenderMode g_render_mode = RenderMode::kHardwareZink;
+
+static bool EnvTruthy(const char *name) {
+  const char *value = getenv(name);
+  if (!value || !*value) return false;
+  return strcmp(value, "0") != 0 && strcasecmp(value, "false") != 0 &&
+         strcasecmp(value, "no") != 0;
+}
+
+static void ApplySoftwareMesaEnv() {
+  setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+  setenv("GALLIUM_DRIVER", "softpipe", 1);
+  setenv("EGL_PLATFORM", "surfaceless", 1);
+  setenv("LIBGL_DRIVERS_PATH", "/usr/lib/dri", 0);
+  unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+  unsetenv("VK_DRIVER_FILES");
+  unsetenv("ZINK_DESCRIPTORS");
+  unsetenv("ZINK_DEBUG");
+}
+
+static EGLDisplay CreateSurfacelessEGLDisplay() {
+  if (!epoxy_has_egl_extension(nullptr, "EGL_MESA_platform_surfaceless"))
+    return EGL_NO_DISPLAY;
+  if (epoxy_has_egl_extension(nullptr, "EGL_EXT_platform_base"))
+    return eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA,
+                                    EGL_DEFAULT_DISPLAY, nullptr);
+  if (epoxy_has_egl_extension(nullptr, "EGL_KHR_platform_base"))
+    return eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                 EGL_DEFAULT_DISPLAY, nullptr);
+  return EGL_NO_DISPLAY;
+}
+
+// Probe EGL in a short-lived child process so an unsupported or crashing GPU
+// driver cannot abort the browser worker or taint Mesa's in-process display
+// cache before falling back to software rendering.
+static bool ProbeSurfacelessEGL(bool software) {
+  const pid_t child = fork();
+  if (child < 0) return false;
+  if (!child) {
+    close(4);
+    if (software) ApplySoftwareMesaEnv();
+    EGLDisplay display = CreateSurfacelessEGLDisplay();
+    if (display == EGL_NO_DISPLAY) _exit(1);
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(display, &major, &minor)) _exit(1);
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) {
+      eglTerminate(display);
+      _exit(1);
+    }
+    const EGLint config_attrs[] = {
+      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+      EGL_NONE
+    };
+    EGLConfig config = nullptr;
+    EGLint count = 0;
+    if (!eglChooseConfig(display, config_attrs, &config, 1, &count) || count < 1) {
+      eglTerminate(display);
+      _exit(1);
+    }
+    const EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
+    if (context == EGL_NO_CONTEXT) {
+      eglTerminate(display);
+      _exit(1);
+    }
+    bool ok = true;
+    if (!software &&
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+      const auto *renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+      // If Mesa silently fell back to a CPU rasterizer during a hardware probe,
+      // report hardware failure so the parent explicitly selects software mode.
+      if (renderer && (strstr(renderer, "softpipe") || strstr(renderer, "llvmpipe") ||
+                       strstr(renderer, "swrast"))) {
+        ok = false;
+      }
+      eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    eglDestroyContext(display, context);
+    eglTerminate(display);
+    _exit(ok ? 0 : 2);
+  }
+  int status = 0;
+  while (waitpid(child, &status, 0) < 0) {
+    if (errno != EINTR) return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static RenderMode SelectRenderMode() {
+  const bool force_cairo = EnvTruthy("AERA_BROWSER_CAIRO");
+  const bool force_sw = EnvTruthy("AERA_BROWSER_SOFTWARE") ||
+                        EnvTruthy("LIBGL_ALWAYS_SOFTWARE");
+  if (!force_cairo && !force_sw && !access("/dev/kgsl-3d0", R_OK | W_OK)) {
+    if (ProbeSurfacelessEGL(false)) {
+      fprintf(stderr, "AERA browser renderer: hardware (Zink/Turnip)\n");
+      return RenderMode::kHardwareZink;
+    }
+    fprintf(stderr, "AERA browser renderer: hardware EGL probe failed; "
+                    "falling back to software rendering\n");
+  }
+  if (!force_cairo && ProbeSurfacelessEGL(true)) {
+    ApplySoftwareMesaEnv();
+    fprintf(stderr, "AERA browser renderer: software (Mesa softpipe)\n");
+    return RenderMode::kSoftwareMesa;
+  }
+  setenv("AERA_BROWSER_CAIRO", "1", 1);
+  unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+  unsetenv("VK_DRIVER_FILES");
+  unsetenv("ZINK_DESCRIPTORS");
+  unsetenv("ZINK_DEBUG");
+  fprintf(stderr, "AERA browser renderer: software (WPE Cairo fallback)\n");
+  return RenderMode::kSoftwareCairo;
+}
+
 struct Session;
 static WPEInputMethodContext *CreateInputMethodContext(WPEDisplay *, WPEView *);
 struct AERADisplay { WPEDisplay parent; Session *session = nullptr; };
@@ -36,13 +154,7 @@ static gpointer GetEGLDisplay(WPEDisplay *, GError **error) {
                         "Mesa surfaceless EGL is unavailable");
     return nullptr;
   }
-  EGLDisplay display = EGL_NO_DISPLAY;
-  if (epoxy_has_egl_extension(nullptr, "EGL_EXT_platform_base"))
-    display = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA,
-                                       EGL_DEFAULT_DISPLAY, nullptr);
-  else if (epoxy_has_egl_extension(nullptr, "EGL_KHR_platform_base"))
-    display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
-                                    EGL_DEFAULT_DISPLAY, nullptr);
+  EGLDisplay display = CreateSurfacelessEGLDisplay();
   if (display != EGL_NO_DISPLAY) return display;
   g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE,
                       "Failed to create the surfaceless EGL display");
@@ -59,9 +171,11 @@ static void aera_display_class_init(AERADisplayClass *klass) {
   };
   display->create_input_method_context = CreateInputMethodContext;
   // Mesa's surfaceless EGL renders WebKit's coordinated layer tree through
-  // Zink and Turnip. WPE then publishes a read-back SHM buffer to the trusted
-  // recovery UI, preserving the existing isolated pixel bridge.
-  display->get_egl_display = GetEGLDisplay;
+  // Zink/Turnip on Adreno or Mesa softpipe on non-Adreno devices. When neither
+  // is available, omit get_egl_display so WPE avoids EGL and falls back to
+  // software Cairo rendering.
+  if (g_render_mode != RenderMode::kSoftwareCairo)
+    display->get_egl_display = GetEGLDisplay;
 }
 struct Session {
   GMainLoop *loop = nullptr;
@@ -353,9 +467,11 @@ static gboolean SnapshotTick(gpointer data) {
   // sparse refresh is enough for pages that never submit a native SHM buffer.
   const gint64 now = g_get_monotonic_time();
   // Accelerated WPE commits every visible change through buffer-rendered.
-  // Snapshots are only a startup compatibility fallback; running them beside
-  // native commits forces a second full-page paint and stalls complex pages.
-  if (s->last_native_frame_us) return G_SOURCE_CONTINUE;
+  // In hardware mode, snapshots are only a startup compatibility fallback;
+  // running them beside native commits forces a second full-page paint and
+  // stalls complex pages. Software modes retain the quiet-period yield below.
+  if (g_render_mode == RenderMode::kHardwareZink && s->last_native_frame_us)
+    return G_SOURCE_CONTINUE;
   const bool interacting = s->last_input_us && now - s->last_input_us < 500000;
   const bool loading = webkit_web_view_get_estimated_load_progress(s->web) < 0.999;
   const bool visual_motion = s->media_playing || now < s->visual_activity_until_us;
@@ -469,6 +585,7 @@ int main(int argc, char **argv) {
   // Only the browser shell owns recovery's pixel/control bridge. WebKit
   // auxiliary execs inherit their own IPC descriptors, never these channels.
   if (fcntl(4, F_SETFD, FD_CLOEXEC)) return 78;
+  g_render_mode = SelectRenderMode();
   s.loop = g_main_loop_new(nullptr, FALSE);
   auto *aera_display = reinterpret_cast<AERADisplay *>(
       g_object_new(aera_display_get_type(), nullptr));
@@ -558,6 +675,21 @@ int main(int argc, char **argv) {
       WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr);
   webkit_user_content_manager_add_script(content, viewport_script);
   webkit_user_script_unref(viewport_script);
+  if (g_render_mode != RenderMode::kHardwareZink) {
+    // Respect a reduced-motion profile in software rendering modes so
+    // decorative infinite CSS animations do not occupy a CPU core and starve
+    // touch scrolling.
+    static const char reduced_motion[] =
+        "*,*::before,*::after{animation-duration:.001s!important;"
+        "animation-delay:0s!important;animation-iteration-count:1!important;"
+        "transition-duration:.001s!important;transition-delay:0s!important;}"
+        "html{scroll-behavior:auto!important;}";
+    auto *motion_sheet = webkit_user_style_sheet_new(reduced_motion,
+        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_STYLE_LEVEL_USER,
+        nullptr, nullptr);
+    webkit_user_content_manager_add_style_sheet(content, motion_sheet);
+    webkit_user_style_sheet_unref(motion_sheet);
+  }
   s.web = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display,
       "settings", settings, "web-context", context, "network-session", network,
       "user-content-manager", content, nullptr));

@@ -73,6 +73,23 @@ Browser startup was confirmed on Onyx. All 77 existing GPU configurations
 are unchanged, and the other 444 runtime members remain byte-identical to
 1.5.5. No recovery or browser host changes are required.
 
+For non-Adreno devices (such as ARM Mali GPUs without `/dev/kgsl-3d0`), see
+`patches/mesa-26.2.2-softpipe-support.md`:
+- Apply `patches/aera-recovery-jail-software-rendering.patch` to
+  `bootable/recovery/aeraui/features/browser/jail_main.cpp` so
+  `aera-browser-jail` makes `/dev/kgsl-3d0` optional and configures Mesa
+  `softpipe` when KGSL is absent.
+- Unpack the base runtime with `python3 source/unpack.py runtime.xz STAGED_RUNTIME`,
+  build Mesa 26.2.2 with `source/build-mesa-software.sh` (`-Dgallium-drivers=zink,softpipe`,
+  no LLVM), and stage it into `STAGED_RUNTIME`.
+- Optionally rebuild `aera-browser-worker` (`source/worker.cpp` now probes
+  surfaceless EGL in an isolated child process and falls back automatically
+  from Adreno Zink to Mesa `softpipe` and WPE Cairo fallback, injecting a
+  reduced-motion stylesheet in software modes). For source WPE rebuilds that
+  also want runtime Cairo fallback via `AERA_BROWSER_CAIRO=1`, apply
+  `patches/wpe-2.52.6-aera-software-fallback.patch` after
+  `patches/wpe-2.52.6-aera-gpu-compositing.patch`.
+
 ```sh
 bash bootable/recovery/ui2/browser/build-worker.sh /tmp/aera-worker
 python3 bootable/recovery/ui2/browser/pack.py STAGED_RUNTIME OUTPUT_DIRECTORY

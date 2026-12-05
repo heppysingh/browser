@@ -1,0 +1,51 @@
+--- a/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
++++ b/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
+@@ -25,11 +25,23 @@
+ #include "config.h"
+ #include "WebPreferences.h"
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace WebKit {
+ 
++static bool aeraCairoFallbackEnabled()
++{
++    const char* value = std::getenv("AERA_BROWSER_CAIRO");
++    return value && *value && std::strcmp(value, "0") != 0;
++}
++
+ void WebPreferences::platformInitializeStore()
+ {
++    if (aeraCairoFallbackEnabled()) {
++        setAcceleratedCompositingEnabled(false);
++        setForceCompositingMode(false);
++        setThreadedScrollingEnabled(false);
++        return;
++    }
+     setAcceleratedCompositingEnabled(true);
+     setForceCompositingMode(true);
+     setThreadedScrollingEnabled(true);
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
+@@ -267,6 +267,10 @@ bool DrawingAreaCoordinatedGraphics::enterAcceleratedCompositingModeIfNeeded()
+     ASSERT(!m_layerTreeHost);
+     if (!m_alwaysUseCompositing) {
+ #if PLATFORM(WPE)
++        const char* value = std::getenv("AERA_BROWSER_CAIRO");
++        if (value && *value && std::strcmp(value, "0") != 0)
++            return false;
+         m_nonCompositedFrameRenderer = NonCompositedFrameRenderer::create(m_webPage);
+ #endif
+         return false;
+--- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
++++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+@@ -223,7 +223,9 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters&& par
+             initializePlatformDisplayIfNeeded();
+     }
+ #else
+-    initializePlatformDisplayIfNeeded();
++    const char* aeraCairo = std::getenv("AERA_BROWSER_CAIRO");
++    if (!aeraCairo || !*aeraCairo || std::strcmp(aeraCairo, "0") == 0)
++        initializePlatformDisplayIfNeeded();
+ #endif
+ #endif
