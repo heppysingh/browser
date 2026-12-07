@@ -195,15 +195,16 @@ jobs:
           rm -rf /tmp/panvk-kbase /tmp/mesa-panvk /tmp/mesa-panvk-build
           git clone --depth 1 "$PANVK_REPO_URL" /tmp/panvk-kbase
 
-          MESA_REPO=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaRepo'])")
           MESA_COMMIT=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaCommit'])")
-          echo "Fetching pinned Mesa commit ${MESA_COMMIT} from ${MESA_REPO}..."
+          MESA_TARBALL_URL="https://gitlab.freedesktop.org/mesa/mesa/-/archive/${MESA_COMMIT}/mesa-${MESA_COMMIT}.tar.gz"
+          echo "Downloading pinned Mesa archive ${MESA_TARBALL_URL}..."
 
+          curl -fSL --retry 3 --retry-delay 5 "$MESA_TARBALL_URL" -o /tmp/mesa-panvk.tar.gz
           mkdir -p /tmp/mesa-panvk
+          tar -xzf /tmp/mesa-panvk.tar.gz --strip-components=1 -C /tmp/mesa-panvk
+          rm -f /tmp/mesa-panvk.tar.gz
+          # apply-patches.sh uses `git -C "$MESA" apply` and `git status`.
           git -C /tmp/mesa-panvk init -q
-          git -C /tmp/mesa-panvk remote add origin "$MESA_REPO"
-          git -C /tmp/mesa-panvk fetch --depth 1 origin "$MESA_COMMIT"
-          git -C /tmp/mesa-panvk checkout -q --detach FETCH_HEAD
 
           PATH="/tmp/mesa-venv/bin:$PATH" \
           MESON=/tmp/mesa-venv/bin/meson \
