@@ -203,13 +203,14 @@ jobs:
           git clone --depth 1 --branch "$PANVK_REPO_TAG" "$PANVK_REPO_URL" /tmp/panvk-kbase
 
           MESA_COMMIT=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaCommit'])")
-          MESA_TARBALL_URL="https://gitlab.freedesktop.org/mesa/mesa/-/archive/${MESA_COMMIT}/mesa-${MESA_COMMIT}.tar.gz"
-          echo "Downloading pinned Mesa archive ${MESA_TARBALL_URL}..."
+          MESA_MIRROR_URL="https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+archive/${MESA_COMMIT}.tar.gz"
+          echo "Downloading pinned Mesa archive from fast mirror ${MESA_MIRROR_URL}..."
 
-          curl -fSL --retry 3 --retry-delay 5 "$MESA_TARBALL_URL" -o /tmp/mesa-panvk.tar.gz
           mkdir -p /tmp/mesa-panvk
-          tar -xzf /tmp/mesa-panvk.tar.gz --strip-components=1 -C /tmp/mesa-panvk
+          curl -fSL --retry 3 --retry-delay 5 "$MESA_MIRROR_URL" -o /tmp/mesa-panvk.tar.gz
+          tar -xzf /tmp/mesa-panvk.tar.gz -C /tmp/mesa-panvk
           rm -f /tmp/mesa-panvk.tar.gz
+          test -f /tmp/mesa-panvk/meson.build
           # apply-patches.sh uses `git -C "$MESA" apply` and `git status`.
           git -C /tmp/mesa-panvk init -q
 
