@@ -74,6 +74,9 @@ fi
     -Dgles2=disabled \
     -Dopengl=false \
     -Dllvm=disabled \
+    -Dmesa-clc=system \
+    -Dprecomp-compiler=system \
+    -Dxlib-lease=disabled \
     -Dxmlconfig=disabled \
     -Dexpat=disabled \
     -Dzstd=disabled \

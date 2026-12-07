@@ -47,8 +47,14 @@ jobs:
             curl \
             flex \
             glslang-tools \
+            libclang-cpp18-dev \
+            libclang-dev \
+            libclc-18-dev \
+            libdrm-dev \
+            libllvmspirvlib-18-dev \
             lld \
             llvm \
+            llvm-dev \
             ninja-build \
             patch \
             pkg-config \
@@ -206,7 +212,47 @@ jobs:
           # apply-patches.sh uses `git -C "$MESA" apply` and `git status`.
           git -C /tmp/mesa-panvk init -q
 
+          # Apply panvk-kbase patches first, then build host codegen tools
+          # (mesa_clc, vtn_bindgen2, panfrost_compile) needed for cross-compiling
+          # PanVK without linking LLVM into the target ARM64 musl driver.
+          /tmp/panvk-kbase/scripts/apply-patches.sh \
+            --profile "${{ inputs.panvk_profile }}" \
+            --mesa /tmp/mesa-panvk
+
+          rm -rf /tmp/panvk-host-tools
           PATH="/tmp/mesa-venv/bin:$PATH" \
+          /tmp/mesa-venv/bin/meson setup /tmp/panvk-host-tools /tmp/mesa-panvk \
+            -Dbuildtype=release \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dpanfrost-kmds=kbase \
+            -Dplatforms= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dmesa-clc=enabled \
+            -Dinstall-mesa-clc=true \
+            -Dprecomp-compiler=enabled \
+            -Dinstall-precomp-compiler=true \
+            -Dllvm=enabled \
+            -Dxmlconfig=disabled \
+            -Dexpat=disabled \
+            -Dzstd=disabled \
+            -Dlibunwind=disabled \
+            -Dbuild-tests=false
+          ninja -C /tmp/panvk-host-tools -j"$(nproc)" \
+            src/compiler/clc/mesa_clc \
+            src/compiler/spirv/vtn_bindgen2 \
+            src/panfrost/clc/panfrost_compile
+          mkdir -p /tmp/panvk-host-tools/bin
+          ln -sf ../src/compiler/clc/mesa_clc /tmp/panvk-host-tools/bin/mesa_clc
+          ln -sf ../src/compiler/spirv/vtn_bindgen2 /tmp/panvk-host-tools/bin/vtn_bindgen2
+          ln -sf ../src/panfrost/clc/panfrost_compile /tmp/panvk-host-tools/bin/panfrost_compile
+
+          PATH="/tmp/panvk-host-tools/bin:/tmp/mesa-venv/bin:$PATH" \
           MESON=/tmp/mesa-venv/bin/meson \
           NINJA=ninja \
           STRIP=llvm-strip \
