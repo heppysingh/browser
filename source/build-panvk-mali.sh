@@ -49,6 +49,38 @@ if [ ! -f "$mesa_source/src/panfrost/lib/kmod/kbase_kmod.c" ]; then
     "$panvk_repo/scripts/apply-patches.sh" --profile "$profile" --mesa "$mesa_source"
 fi
 
+# Work around upstream panvk-kbase-android csf-v11/226 referencing gs_bo_pool
+# when built without the jm-v7-wip geometry-shader pool field.
+if grep -q 'pool->gs_bo_pool' "$mesa_source/src/panfrost/vulkan/panvk_cmd_pool.c" && \
+   ! grep -q 'gs_bo_pool' "$mesa_source/src/panfrost/vulkan/panvk_cmd_pool.h"; then
+    python3 - "$mesa_source/src/panfrost/vulkan/panvk_cmd_pool.c" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+src = p.read_text()
+assert "#define PANVK_CMD_POOL_BO_POOLS 6" in src
+old_body = (
+    "   out[0] = &pool->cs_bo_pool;\n"
+    "   out[1] = &pool->desc_bo_pool;\n"
+    "   out[2] = &pool->varying_bo_pool;\n"
+    "   out[3] = &pool->gs_bo_pool;\n"
+    "   out[4] = &pool->tls_bo_pool;\n"
+    "   out[5] = &pool->tls_big_bo_pool;\n"
+)
+new_body = (
+    "   out[0] = &pool->cs_bo_pool;\n"
+    "   out[1] = &pool->desc_bo_pool;\n"
+    "   out[2] = &pool->varying_bo_pool;\n"
+    "   out[3] = &pool->tls_bo_pool;\n"
+    "   out[4] = &pool->tls_big_bo_pool;\n"
+)
+assert old_body in src, "Expected panvk_cmd_pool_bo_pools body not found"
+src = src.replace("#define PANVK_CMD_POOL_BO_POOLS 6", "#define PANVK_CMD_POOL_BO_POOLS 5", 1)
+src = src.replace(old_body, new_body, 1)
+p.write_text(src)
+PYEOF
+fi
+
 # Add /dev/kgsl-3d0 fallback node probing so unmodified AERA Recovery jails
 # can expose /dev/mali0 via `mount --bind /dev/mali0 /dev/kgsl-3d0`.
 if ! grep -q '"/dev/kgsl-3d0"' "$mesa_source/src/panfrost/vulkan/panvk_instance.c"; then
