@@ -28,6 +28,7 @@ env:
   MESA_VERSION: "26.2.2"
   MESA_URL: "https://archive.mesa3d.org/mesa-26.2.2.tar.xz"
   PANVK_REPO_URL: "https://github.com/zenithblue-oss/panvk-kbase-android.git"
+  PANVK_REPO_TAG: "panvk-kbase-v26.3.1"
   ALPINE_BRANCH: "v3.23"
 
 jobs:
@@ -199,7 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf /tmp/panvk-kbase /tmp/mesa-panvk /tmp/mesa-panvk-build
-          git clone --depth 1 "$PANVK_REPO_URL" /tmp/panvk-kbase
+          git clone --depth 1 --branch "$PANVK_REPO_TAG" "$PANVK_REPO_URL" /tmp/panvk-kbase
 
           MESA_COMMIT=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaCommit'])")
           MESA_TARBALL_URL="https://gitlab.freedesktop.org/mesa/mesa/-/archive/${MESA_COMMIT}/mesa-${MESA_COMMIT}.tar.gz"
