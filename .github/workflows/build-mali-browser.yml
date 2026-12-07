@@ -1,0 +1,325 @@
+name: Build AERA Browser (Mali GPU + Software Fallback)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Plugin version string written to plugin.json (SemVer)"
+        required: true
+        default: "1.5.6-mali"
+        type: string
+      panvk_profile:
+        description: "panvk-kbase-android profile (g615-v11-csf is universal v6-v14 incl. G57 v9)"
+        required: true
+        default: "g615-v11-csf"
+        type: string
+      create_release:
+        description: "Publish outputs as a GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  BASE_RUNTIME_URL: "https://github.com/AERA-Plugins/browser/releases/download/v1.5.6/runtime.xz"
+  BASE_RUNTIME_SHA256: "009a7c1391d0af9bc15082545c6dd0269ea47fc476f5e672bb7680cd63fb0a29"
+  MESA_VERSION: "26.2.2"
+  MESA_URL: "https://archive.mesa3d.org/mesa-26.2.2.tar.xz"
+  PANVK_REPO_URL: "https://github.com/zenithblue-oss/panvk-kbase-android.git"
+  ALPINE_BRANCH: "v3.23"
+
+jobs:
+  build-mali-browser:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout browser repository
+        uses: actions/checkout@v4
+
+      - name: Install host cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison \
+            clang \
+            curl \
+            flex \
+            glslang-tools \
+            lld \
+            llvm \
+            ninja-build \
+            patch \
+            pkg-config \
+            python3 \
+            python3-mako \
+            python3-packaging \
+            python3-venv \
+            python3-yaml \
+            xz-utils \
+            zip
+
+          python3 -m venv /tmp/mesa-venv
+          /tmp/mesa-venv/bin/pip install --upgrade pip
+          /tmp/mesa-venv/bin/pip install "meson>=1.4.0" mako pyyaml packaging
+          /tmp/mesa-venv/bin/meson --version
+
+      - name: Prepare Alpine aarch64 musl sysroot and Meson cross file
+        run: |
+          set -euo pipefail
+          SYSROOT=/tmp/alpine-sysroot
+          CROSS_DIR=/tmp/aera-cross
+          mkdir -p "$SYSROOT" "$CROSS_DIR" /tmp/apk-tools
+
+          ALPINE_CDN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
+          APK_PKG=$(curl -fsSL "${ALPINE_CDN}/main/x86_64/" \
+            | grep -oE 'apk-tools-static-[0-9][^"]+\.apk' | head -n1)
+          test -n "$APK_PKG"
+          curl -fsSL "${ALPINE_CDN}/main/x86_64/${APK_PKG}" -o /tmp/apk-tools/apk.apk
+          gzip -dc /tmp/apk-tools/apk.apk \
+            | tar --warning=no-unknown-keyword -x --ignore-zeros \
+                -C /tmp/apk-tools sbin/apk.static
+          chmod +x /tmp/apk-tools/sbin/apk.static
+
+          /tmp/apk-tools/sbin/apk.static \
+            --arch aarch64 \
+            -X "${ALPINE_CDN}/main" \
+            -X "${ALPINE_CDN}/community" \
+            --allow-untrusted \
+            --usermode \
+            --root "$SYSROOT" \
+            --initdb \
+            --no-scripts \
+            add \
+              musl-dev \
+              linux-headers \
+              gcc \
+              g++ \
+              libgcc \
+              libstdc++ \
+              libstdc++-dev \
+              libdrm-dev \
+              zlib-dev \
+              vulkan-headers \
+              vulkan-loader-dev
+
+          GCC_VER=$(ls "$SYSROOT/usr/include/c++" | sort -V | tail -n1)
+          test -n "$GCC_VER"
+          GCC_LIB_DIR="${SYSROOT}/usr/lib/gcc/aarch64-alpine-linux-musl/${GCC_VER}"
+          test -d "$GCC_LIB_DIR"
+          echo "Detected Alpine GCC toolchain version: ${GCC_VER}"
+
+          cat <<EOF > "$CROSS_DIR/clang"
+          #!/bin/bash
+          exec clang \
+            --target=aarch64-alpine-linux-musl \
+            --sysroot=${SYSROOT} \
+            --gcc-toolchain=${SYSROOT}/usr \
+            -B${GCC_LIB_DIR} \
+            "\$@"
+          EOF
+
+          cat <<EOF > "$CROSS_DIR/clang++"
+          #!/bin/bash
+          exec clang++ \
+            --target=aarch64-alpine-linux-musl \
+            --sysroot=${SYSROOT} \
+            --gcc-toolchain=${SYSROOT}/usr \
+            -isystem ${SYSROOT}/usr/include/c++/${GCC_VER} \
+            -isystem ${SYSROOT}/usr/include/c++/${GCC_VER}/aarch64-alpine-linux-musl \
+            -B${GCC_LIB_DIR} \
+            "\$@"
+          EOF
+
+          cat <<EOF > "$CROSS_DIR/pkg-config"
+          #!/bin/bash
+          export PKG_CONFIG_DIR=""
+          export PKG_CONFIG_LIBDIR="${SYSROOT}/usr/lib/pkgconfig:${SYSROOT}/usr/share/pkgconfig"
+          export PKG_CONFIG_SYSROOT_DIR="${SYSROOT}"
+          exec /usr/bin/pkg-config "\$@"
+          EOF
+
+          chmod +x "$CROSS_DIR/clang" "$CROSS_DIR/clang++" "$CROSS_DIR/pkg-config"
+
+          cat <<EOF > "$CROSS_DIR/aarch64-musl.cross"
+          [binaries]
+          c = '${CROSS_DIR}/clang'
+          cpp = '${CROSS_DIR}/clang++'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
+          pkg-config = '${CROSS_DIR}/pkg-config'
+          pkgconfig = '${CROSS_DIR}/pkg-config'
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+
+          [built-in options]
+          c_link_args = ['-fuse-ld=lld', '-L${GCC_LIB_DIR}']
+          cpp_link_args = ['-fuse-ld=lld', '-L${GCC_LIB_DIR}']
+          EOF
+
+      - name: Download and unpack base v1.5.6 runtime
+        run: |
+          set -euo pipefail
+          curl -fsSL "$BASE_RUNTIME_URL" -o /tmp/base-runtime.xz
+          echo "${BASE_RUNTIME_SHA256}  /tmp/base-runtime.xz" | sha256sum -c -
+          rm -rf /tmp/staged-runtime
+          python3 source/unpack.py /tmp/base-runtime.xz /tmp/staged-runtime
+
+      - name: Build Mesa 26.2.2 (zink + softpipe fallback)
+        run: |
+          set -euo pipefail
+          curl -fsSL "$MESA_URL" -o "/tmp/mesa-${MESA_VERSION}.tar.xz"
+          rm -rf "/tmp/mesa-${MESA_VERSION}" /tmp/mesa-build
+          tar -xf "/tmp/mesa-${MESA_VERSION}.tar.xz" -C /tmp
+
+          PATH="/tmp/mesa-venv/bin:$PATH" \
+          MESON=/tmp/mesa-venv/bin/meson \
+          NINJA=ninja \
+          STRIP=llvm-strip \
+          READELF=llvm-readelf \
+          AERA_BROWSER_JOBS="$(nproc)" \
+          bash source/build-mesa-software.sh \
+            "/tmp/mesa-${MESA_VERSION}" \
+            /tmp/mesa-build \
+            /tmp/aera-cross/aarch64-musl.cross \
+            --stage /tmp/staged-runtime
+
+      - name: Build Mali kbase PanVK Vulkan ICD (libvulkan_panfrost.so)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/panvk-kbase /tmp/mesa-panvk /tmp/mesa-panvk-build
+          git clone --depth 1 "$PANVK_REPO_URL" /tmp/panvk-kbase
+
+          MESA_REPO=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaRepo'])")
+          MESA_COMMIT=$(python3 -c "import json; print(json.load(open('/tmp/panvk-kbase/sources.lock'))['mesaCommit'])")
+          echo "Fetching pinned Mesa commit ${MESA_COMMIT} from ${MESA_REPO}..."
+
+          mkdir -p /tmp/mesa-panvk
+          git -C /tmp/mesa-panvk init -q
+          git -C /tmp/mesa-panvk remote add origin "$MESA_REPO"
+          git -C /tmp/mesa-panvk fetch --depth 1 origin "$MESA_COMMIT"
+          git -C /tmp/mesa-panvk checkout -q --detach FETCH_HEAD
+
+          PATH="/tmp/mesa-venv/bin:$PATH" \
+          MESON=/tmp/mesa-venv/bin/meson \
+          NINJA=ninja \
+          STRIP=llvm-strip \
+          READELF=llvm-readelf \
+          AERA_BROWSER_JOBS="$(nproc)" \
+          bash source/build-panvk-mali.sh \
+            /tmp/panvk-kbase \
+            /tmp/mesa-panvk \
+            /tmp/mesa-panvk-build \
+            /tmp/aera-cross/aarch64-musl.cross \
+            --profile "${{ inputs.panvk_profile }}" \
+            --stage /tmp/staged-runtime
+
+      - name: Pack runtime.xz, update plugin.json, and build .aerap bundle
+        env:
+          PLUGIN_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/out /tmp/verify-unpack
+          mkdir -p /tmp/out
+          python3 source/pack.py /tmp/staged-runtime /tmp/out
+
+          # Round-trip unpack check to verify XZ stream, padding, symlinks, and hashes.
+          python3 source/unpack.py /tmp/out/runtime.xz /tmp/verify-unpack
+
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          out = Path("/tmp/out")
+          header = (out / "aera_browser_payload.hpp").read_text()
+
+          def read_val(name):
+              m = re.search(rf"{name}(?:\[\])?\s*=\s*\"?([^;\"]+)\"?", header)
+              assert m, f"Missing {name} in aera_browser_payload.hpp"
+              return m.group(1).rstrip("ULL")
+
+          manifest = json.loads(Path("plugin.json").read_text())
+          version = os.environ["PLUGIN_VERSION"].strip()
+          manifest["version"] = version
+          manifest["description"] = (
+              "Full-height mobile WebKit browser with persistent cookies, "
+              "configurable homepage and zoom, managed downloads, video, "
+              "AERA speaker audio, Mali PanVK GPU compositing, and Mesa softpipe fallback."
+          )
+          manifest["payload_size"] = int(read_val("kCompressedBytes"))
+          manifest["payload_sha256"] = read_val("kCompressedHash")
+          manifest["expanded_size"] = int(read_val("kExpandedBytes"))
+          manifest["expanded_sha256"] = read_val("kExpandedHash")
+          manifest["member_count"] = int(read_val("kMemberCount"))
+
+          (out / "plugin.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+          print("Generated /tmp/out/plugin.json:")
+          print(json.dumps({k: manifest[k] for k in (
+              "id", "version", "payload_size", "payload_sha256",
+              "expanded_size", "expanded_sha256", "member_count"
+          )}, indent=2))
+          PYEOF
+
+          AERAP="/tmp/out/AERA-Browser-${PLUGIN_VERSION}.aerap"
+          zip -j -0 "$AERAP" /tmp/out/plugin.json /tmp/out/runtime.xz
+          ls -lh /tmp/out/
+
+          {
+            echo "## AERA Browser Mali GPU Build (\`${PLUGIN_VERSION}\`)"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for f in "$AERAP" /tmp/out/runtime.xz /tmp/out/plugin.json; do
+              sz=$(stat -c%s "$f")
+              sha=$(sha256sum "$f" | awk '{print $1}')
+              echo "| \`$(basename "$f")\` | ${sz} bytes | \`${sha}\` |"
+            done
+            echo ""
+            echo "### Usage on unmodified AERA Recovery (no recovery rebuild needed)"
+            echo "1. Install \`AERA-Browser-${PLUGIN_VERSION}.aerap\` locally via AERA Plugin Manager."
+            echo "2. Before opening the browser, expose \`/dev/mali0\` at \`/dev/kgsl-3d0\` in AERA Terminal or ADB shell:"
+            echo ""
+            echo "\`\`\`sh"
+            echo "touch /dev/kgsl-3d0 && mount --bind /dev/mali0 /dev/kgsl-3d0"
+            echo "\`\`\`"
+            echo ""
+            echo "3. Launch AERA Browser (uses \`WebKit -> Mesa EGL -> Zink -> PanVK (mali_kbase) -> /dev/mali0\`, with automatic fallback to Mesa \`softpipe\` if \`/dev/kgsl-3d0\` is not a Mali device)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aera-browser-${{ inputs.version }}
+          path: |
+            /tmp/out/AERA-Browser-${{ inputs.version }}.aerap
+            /tmp/out/runtime.xz
+            /tmp/out/plugin.json
+            /tmp/out/aera_browser_payload.hpp
+          if-no-files-found: error
+
+      - name: Create GitHub Release (optional)
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}-${{ github.run_number }}
+          name: AERA Browser ${{ inputs.version }} (Mali PanVK GPU + Software Fallback)
+          files: |
+            /tmp/out/AERA-Browser-${{ inputs.version }}.aerap
+            /tmp/out/runtime.xz
+            /tmp/out/plugin.json
+          body: |
+            AERA Browser runtime built with Mesa PanVK (`mali_kbase`, universal v6-v14 including Mali-G57 MC2) + Mesa 26.2.2 `zink,softpipe` fallback.
+
+            On unmodified AERA Recovery (without rebuilding recovery), run once per boot before opening the browser:
+            ```sh
+            touch /dev/kgsl-3d0 && mount --bind /dev/mali0 /dev/kgsl-3d0
+            ```
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
