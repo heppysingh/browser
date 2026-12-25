@@ -45,8 +45,15 @@ done
 browser_source=$(cd -- "$(dirname -- "$0")" && pwd)
 
 # Apply the panvk-kbase-android patch stack if not already applied.
+# For the universal g615-v11-csf profile (v6/v7/v9-v14 incl. Mali-G57 MC2),
+# prefer scripts/prepare-rc5-tree.sh, which matches the tested
+# panvk-kbase-v26.3.1 release tree (csf-v11 <= 233, jm-v9, jm-v7, jm-v7-wip <= 0175).
 if [ ! -f "$mesa_source/src/panfrost/lib/kmod/kbase_kmod.c" ]; then
-    "$panvk_repo/scripts/apply-patches.sh" --profile "$profile" --mesa "$mesa_source"
+    if [ "$profile" = "g615-v11-csf" ] && [ -x "$panvk_repo/scripts/prepare-rc5-tree.sh" ]; then
+        "$panvk_repo/scripts/prepare-rc5-tree.sh" --mesa "$mesa_source"
+    else
+        "$panvk_repo/scripts/apply-patches.sh" --profile "$profile" --mesa "$mesa_source"
+    fi
 fi
 
 # Work around upstream panvk-kbase-android csf-v11/226 referencing gs_bo_pool
@@ -157,7 +164,7 @@ if [ -n "$stage_root" ]; then
   "file_format_version": "1.0.0",
   "ICD": {
     "library_path": "/usr/lib/libvulkan_panfrost.so",
-    "api_version": "1.4.321"
+    "api_version": "1.4.363"
   }
 }
 EOF

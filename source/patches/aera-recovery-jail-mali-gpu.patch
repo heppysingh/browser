@@ -1,0 +1,123 @@
+--- a/aeraui/features/browser/jail_main.cpp
++++ b/aeraui/features/browser/jail_main.cpp
+@@ -20,6 +20,7 @@
+ #include <sys/utsname.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
++#include <vector>
+ 
+ static constexpr uid_t kBrowserUid = 99090;
+ static constexpr uid_t kTelegramUid = 99091;
+@@ -430,22 +431,29 @@
+                                 "size=1M,mode=0755"), "private devices");
+   for (const char *device : {"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"})
+     Check(minijail_bind(jail, device, device, 1), "safe character device");
+-  // The browser receives one GPU character device plus the system DMA heap
+-  // Turnip needs for Vulkan external-memory file descriptors. It receives no
+-  // display, input, camera, Binder or storage devices; exposing the wider host
+-  // /dev tree or Android's vendor EGL stack is unnecessary.
++  // The browser receives one GPU character device (/dev/kgsl-3d0 for Adreno
++  // Turnip or /dev/mali0 for Mali PanVK kbase) plus the system DMA heap used
++  // for Vulkan external-memory file descriptors. It receives no display, input,
++  // camera, Binder or storage devices; exposing the wider host /dev tree or
++  // Android's vendor EGL stack is unnecessary. When neither GPU node exists,
++  // skip device binding so the runtime can use Mesa softpipe rendering.
++  const bool has_kgsl = !access("/dev/kgsl-3d0", R_OK | W_OK);
++  const bool has_mali = !has_kgsl && !access("/dev/mali0", R_OK | W_OK);
+   if (!retroarch && !doom && !telegram && !media && !recorder &&
+       !streams_media && !streams_engine) {
+-    Check(minijail_bind(jail, "/dev/kgsl-3d0", "/dev/kgsl-3d0", 1),
+-          "browser GPU device");
+-    if (!access("/dev/dma_heap/system", R_OK | W_OK)) {
+-      Check(minijail_bind(jail, "/dev/dma_heap/system", "/dev/dma_heap/system", 1),
+-            "browser system DMA heap");
+-    } else if (!access("/dev/ion", R_OK | W_OK)) {
+-      // Android 10-era Qualcomm kernels predate DMA-BUF heaps. Turnip retains
+-      // its legacy ION allocator for these devices.
+-      Check(minijail_bind(jail, "/dev/ion", "/dev/ion", 1),
+-            "browser system ION allocator");
++    if (has_kgsl || has_mali) {
++      const char *gpu_device = has_kgsl ? "/dev/kgsl-3d0" : "/dev/mali0";
++      Check(minijail_bind(jail, gpu_device, gpu_device, 1),
++            "browser GPU device");
++      if (!access("/dev/dma_heap/system", R_OK | W_OK)) {
++        Check(minijail_bind(jail, "/dev/dma_heap/system", "/dev/dma_heap/system", 1),
++              "browser system DMA heap");
++      } else if (!access("/dev/ion", R_OK | W_OK)) {
++        // Android 10-era Qualcomm kernels predate DMA-BUF heaps. Turnip retains
++        // its legacy ION allocator for these devices.
++        Check(minijail_bind(jail, "/dev/ion", "/dev/ion", 1),
++              "browser system ION allocator");
++      }
+     }
+     if (browser)
+       Check(minijail_bind(jail, "/sdcard/AERA/Downloads", "/downloads", 1),
+@@ -531,7 +539,11 @@
+   }
+   std::string locale_env = "AERA_LOCALE=" + locale;
+   std::string lang_env = "LANG=" + locale + ".UTF-8";
+-  char *const browser_environment[] = {
++  const bool use_turnip =
++      has_kgsl && !access("/usr/share/vulkan/icd.d/freedreno_icd.json", R_OK);
++  const bool use_panvk =
++      has_mali && !access("/usr/share/vulkan/icd.d/panfrost_icd.json", R_OK);
++  std::vector<char *> browser_environment = {
+     const_cast<char *>("PATH=/usr/bin"), const_cast<char *>("HOME=/tmp"),
+     const_cast<char *>("TMPDIR=/tmp"), const_cast<char *>(lang_env.c_str()),
+     const_cast<char *>(locale_env.c_str()),
+@@ -544,17 +556,8 @@
+     // desktop service into a resolver failure before libc sends DNS.
+     const_cast<char *>("GIO_USE_PROXY_RESOLVER=dummy"),
+     const_cast<char *>("GIO_USE_NETWORK_MONITOR=base"),
+-    // WebKit coordinated graphics -> Mesa EGL -> Zink -> Turnip -> KGSL.
+-    // Output remains a WPE SHM frame; the browser never gets the recovery
+-    // framebuffer or the trusted UI's EGL context.
+-    const_cast<char *>("VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.json"),
+-    const_cast<char *>("MESA_LOADER_DRIVER_OVERRIDE=zink"),
+     const_cast<char *>("LIBGL_DRIVERS_PATH=/usr/lib/dri"),
+     const_cast<char *>("EGL_PLATFORM=surfaceless"),
+-    const_cast<char *>("ZINK_DESCRIPTORS=lazy"),
+-    // Keep WebKit's independently updated video and page layers ordered on
+-    // Turnip, and finish SHM readback before publishing the composed frame.
+-    const_cast<char *>("ZINK_DEBUG=sync,flushsync"),
+     const_cast<char *>("MESA_SHADER_CACHE_DISABLE=true"),
+     // Keep multimedia discovery completely inside the extracted runtime. The
+     // registry belongs in the private writable tmpfs; the runtime itself and
+@@ -570,7 +573,28 @@
+     const_cast<char *>("ICU_DATA=/usr/share/icu/76.1"),
+     const_cast<char *>("FONTCONFIG_PATH=/etc/fonts"),
+     const_cast<char *>("XKB_CONFIG_ROOT=/usr/share/X11/xkb"),
+-    nullptr};
++  };
++  if (use_turnip || use_panvk) {
++    // WebKit coordinated graphics -> Mesa EGL -> Zink -> Turnip (KGSL) or
++    // PanVK (mali_kbase). Output remains a WPE SHM frame; the browser never
++    // gets the recovery framebuffer or the trusted UI's EGL context.
++    browser_environment.push_back(const_cast<char *>(
++        use_panvk ? "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/panfrost_icd.json"
++                  : "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.json"));
++    browser_environment.push_back(
++        const_cast<char *>("MESA_LOADER_DRIVER_OVERRIDE=zink"));
++    browser_environment.push_back(
++        const_cast<char *>("ZINK_DESCRIPTORS=lazy"));
++    // Keep WebKit's independently updated video and page layers ordered, and
++    // finish SHM readback before publishing the composed frame.
++    browser_environment.push_back(
++        const_cast<char *>("ZINK_DEBUG=sync,flushsync"));
++  } else {
++    browser_environment.push_back(const_cast<char *>("LIBGL_ALWAYS_SOFTWARE=1"));
++    browser_environment.push_back(const_cast<char *>("GALLIUM_DRIVER=softpipe"));
++    browser_environment.push_back(const_cast<char *>("AERA_BROWSER_SOFTWARE=1"));
++  }
++  browser_environment.push_back(nullptr);
+   char *const retroarch_environment[] = {
+     const_cast<char *>("PATH=/usr/bin"), const_cast<char *>("HOME=/tmp"),
+     const_cast<char *>("TMPDIR=/tmp"), const_cast<char *>(lang_env.c_str()),
+@@ -620,6 +644,6 @@
+          recorder ? recorder_args : browser_args,
+          retroarch ? retroarch_environment : doom ? doom_environment :
+          telegram ? telegram_environment :
+-         browser_environment);
++         browser_environment.data());
+   Die("exec isolated browser");
+ }

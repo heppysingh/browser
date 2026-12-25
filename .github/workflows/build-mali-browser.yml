@@ -211,15 +211,28 @@ jobs:
           tar -xzf /tmp/mesa-panvk.tar.gz -C /tmp/mesa-panvk
           rm -f /tmp/mesa-panvk.tar.gz
           test -f /tmp/mesa-panvk/meson.build
-          # apply-patches.sh uses `git -C "$MESA" apply` and `git status`.
+          # prepare-rc5-tree.sh requires a clean git repo whose HEAD resolves to 5a07217f
+          # and uses `git am` for patches/jm-v7-wip/*.patch.
           git -C /tmp/mesa-panvk init -q
+          git -C /tmp/mesa-panvk config user.name "AERA Browser CI"
+          git -C /tmp/mesa-panvk config user.email "ci@aera.local"
+          git -C /tmp/mesa-panvk add -A
+          git -C /tmp/mesa-panvk commit -q --no-verify -m "mesa: pinned ${MESA_COMMIT}"
+          SHORT_COMMIT="${MESA_COMMIT:0:8}"
+          git -C /tmp/mesa-panvk tag -f "$SHORT_COMMIT" HEAD
 
           # Apply panvk-kbase patches first, then build host codegen tools
           # (mesa_clc, vtn_bindgen2, panfrost_compile) needed for cross-compiling
           # PanVK without linking LLVM into the target ARM64 musl driver.
-          /tmp/panvk-kbase/scripts/apply-patches.sh \
-            --profile "${{ inputs.panvk_profile }}" \
-            --mesa /tmp/mesa-panvk
+          if [ "${{ inputs.panvk_profile }}" = "g615-v11-csf" ] && \
+             [ -x /tmp/panvk-kbase/scripts/prepare-rc5-tree.sh ]; then
+            /tmp/panvk-kbase/scripts/prepare-rc5-tree.sh \
+              --mesa /tmp/mesa-panvk
+          else
+            /tmp/panvk-kbase/scripts/apply-patches.sh \
+              --profile "${{ inputs.panvk_profile }}" \
+              --mesa /tmp/mesa-panvk
+          fi
 
           rm -rf /tmp/panvk-host-tools
           PATH="/tmp/mesa-venv/bin:$PATH" \
@@ -318,6 +331,7 @@ jobs:
 
           AERAP="/tmp/out/AERA-Browser-${PLUGIN_VERSION}.aerap"
           zip -j -0 "$AERAP" /tmp/out/plugin.json /tmp/out/runtime.xz
+          cp source/patches/aera-recovery-jail-mali-gpu.patch /tmp/out/
           ls -lh /tmp/out/
 
           {
@@ -331,15 +345,18 @@ jobs:
               echo "| \`$(basename "$f")\` | ${sz} bytes | \`${sha}\` |"
             done
             echo ""
-            echo "### Usage on unmodified AERA Recovery (no recovery rebuild needed)"
+            echo "### Option A (recommended when \`/dev/mali0\` is live in AERA Recovery)"
+            echo "1. Apply \`aera-recovery-jail-mali-gpu.patch\` to \`bootable/recovery\` so \`aera-browser-jail\` binds \`/dev/mali0\` natively and selects \`panfrost_icd.json\` (retaining Adreno \`/dev/kgsl-3d0\` and \`softpipe\` fallback)."
+            echo "2. Install \`AERA-Browser-${PLUGIN_VERSION}.aerap\` locally via AERA Plugin Manager."
+            echo "3. Launch AERA Browser (\`WebKit -> Mesa EGL -> Zink -> PanVK (mali_kbase) -> /dev/mali0\`)."
+            echo ""
+            echo "### Option B (unmodified AERA Recovery, no recovery rebuild)"
             echo "1. Install \`AERA-Browser-${PLUGIN_VERSION}.aerap\` locally via AERA Plugin Manager."
             echo "2. Before opening the browser, expose \`/dev/mali0\` at \`/dev/kgsl-3d0\` in AERA Terminal or ADB shell:"
             echo ""
             echo "\`\`\`sh"
             echo "touch /dev/kgsl-3d0 && mount --bind /dev/mali0 /dev/kgsl-3d0"
             echo "\`\`\`"
-            echo ""
-            echo "3. Launch AERA Browser (uses \`WebKit -> Mesa EGL -> Zink -> PanVK (mali_kbase) -> /dev/mali0\`, with automatic fallback to Mesa \`softpipe\` if \`/dev/kgsl-3d0\` is not a Mali device)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload workflow artifacts
@@ -351,6 +368,7 @@ jobs:
             /tmp/out/runtime.xz
             /tmp/out/plugin.json
             /tmp/out/aera_browser_payload.hpp
+            /tmp/out/aera-recovery-jail-mali-gpu.patch
           if-no-files-found: error
 
       - name: Create GitHub Release (optional)
@@ -363,10 +381,13 @@ jobs:
             /tmp/out/AERA-Browser-${{ inputs.version }}.aerap
             /tmp/out/runtime.xz
             /tmp/out/plugin.json
+            /tmp/out/aera-recovery-jail-mali-gpu.patch
           body: |
-            AERA Browser runtime built with Mesa PanVK (`mali_kbase`, universal v6-v14 including Mali-G57 MC2) + Mesa 26.2.2 `zink,softpipe` fallback.
+            AERA Browser runtime built with Mesa PanVK (`mali_kbase`, `panvk-kbase-v26.3.1` universal v6-v14 tree including Mali-G57 MC2 `0x90930010`) + Mesa 26.2.2 `zink,softpipe` fallback.
 
-            On unmodified AERA Recovery (without rebuilding recovery), run once per boot before opening the browser:
+            **Option A (native `/dev/mali0`):** Apply `aera-recovery-jail-mali-gpu.patch` to `bootable/recovery/aeraui/features/browser/jail_main.cpp` and rebuild recovery so `aera-browser-jail` binds `/dev/mali0` directly and selects `panfrost_icd.json`.
+
+            **Option B (unmodified AERA Recovery):** Run once per boot before opening the browser:
             ```sh
             touch /dev/kgsl-3d0 && mount --bind /dev/mali0 /dev/kgsl-3d0
             ```

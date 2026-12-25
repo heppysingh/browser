@@ -37,6 +37,19 @@ static bool EnvTruthy(const char *name) {
          strcasecmp(value, "no") != 0;
 }
 
+static void ApplyHardwareMesaEnv(bool has_mali) {
+  unsetenv("LIBGL_ALWAYS_SOFTWARE");
+  unsetenv("GALLIUM_DRIVER");
+  setenv("EGL_PLATFORM", "surfaceless", 0);
+  setenv("LIBGL_DRIVERS_PATH", "/usr/lib/dri", 0);
+  setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 0);
+  setenv("ZINK_DESCRIPTORS", "lazy", 0);
+  setenv("ZINK_DEBUG", "sync,flushsync", 0);
+  if (has_mali && !access("/usr/share/vulkan/icd.d/panfrost_icd.json", R_OK)) {
+    setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/panfrost_icd.json", 1);
+  }
+}
+
 static void ApplySoftwareMesaEnv() {
   setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
   setenv("GALLIUM_DRIVER", "softpipe", 1);
@@ -63,12 +76,13 @@ static EGLDisplay CreateSurfacelessEGLDisplay() {
 // Probe EGL in a short-lived child process so an unsupported or crashing GPU
 // driver cannot abort the browser worker or taint Mesa's in-process display
 // cache before falling back to software rendering.
-static bool ProbeSurfacelessEGL(bool software) {
+static bool ProbeSurfacelessEGL(bool software, bool has_mali = false) {
   const pid_t child = fork();
   if (child < 0) return false;
   if (!child) {
     close(4);
     if (software) ApplySoftwareMesaEnv();
+    else ApplyHardwareMesaEnv(has_mali);
     EGLDisplay display = CreateSurfacelessEGLDisplay();
     if (display == EGL_NO_DISPLAY) _exit(1);
     EGLint major = 0, minor = 0;
@@ -120,9 +134,13 @@ static RenderMode SelectRenderMode() {
   const bool force_cairo = EnvTruthy("AERA_BROWSER_CAIRO");
   const bool force_sw = EnvTruthy("AERA_BROWSER_SOFTWARE") ||
                         EnvTruthy("LIBGL_ALWAYS_SOFTWARE");
-  if (!force_cairo && !force_sw && !access("/dev/kgsl-3d0", R_OK | W_OK)) {
-    if (ProbeSurfacelessEGL(false)) {
-      fprintf(stderr, "AERA browser renderer: hardware (Zink/Turnip)\n");
+  const bool has_mali = !access("/dev/mali0", R_OK | W_OK);
+  const bool has_kgsl = !access("/dev/kgsl-3d0", R_OK | W_OK);
+  if (!force_cairo && !force_sw && (has_mali || has_kgsl)) {
+    if (ProbeSurfacelessEGL(false, has_mali)) {
+      ApplyHardwareMesaEnv(has_mali);
+      fprintf(stderr, "AERA browser renderer: hardware (%s)\n",
+              has_mali ? "Zink/PanVK" : "Zink/Turnip");
       return RenderMode::kHardwareZink;
     }
     fprintf(stderr, "AERA browser renderer: hardware EGL probe failed; "
@@ -171,9 +189,9 @@ static void aera_display_class_init(AERADisplayClass *klass) {
   };
   display->create_input_method_context = CreateInputMethodContext;
   // Mesa's surfaceless EGL renders WebKit's coordinated layer tree through
-  // Zink/Turnip on Adreno or Mesa softpipe on non-Adreno devices. When neither
-  // is available, omit get_egl_display so WPE avoids EGL and falls back to
-  // software Cairo rendering.
+  // Zink/Turnip on Adreno, Zink/PanVK on Mali, or Mesa softpipe on CPU. When
+  // none is available, omit get_egl_display so WPE avoids EGL and falls back
+  // to software Cairo rendering.
   if (g_render_mode != RenderMode::kSoftwareCairo)
     display->get_egl_display = GetEGLDisplay;
 }

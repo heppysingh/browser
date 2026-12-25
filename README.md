@@ -13,9 +13,11 @@ viewport so pages extend behind AERA's floating dock. It uses a 120 Hz WPE
 frame scheduler and a double-buffered bridge that avoids the recovery-side
 full-frame copy. Hardware page compositing uses Mesa 26.2.2,
 Zink, Turnip, and Adreno KGSL devices. Non-Adreno devices (such as ARM Mali
-GPUs) can use CPU software rendering via Mesa `softpipe` (with automatic
-fallback in `source/worker.cpp` and optional WPE Cairo fallback); see
-`source/patches/mesa-26.2.2-softpipe-support.md` and
+GPUs) can use either GPU compositing via Mesa PanVK (`mali_kbase`, `/dev/mali0`;
+see `source/patches/panvk-mali-kbase-support.md` and
+`source/patches/aera-recovery-jail-mali-gpu.patch`) or CPU software rendering
+via Mesa `softpipe` (with automatic fallback in `source/worker.cpp` and optional
+WPE Cairo fallback); see `source/patches/mesa-26.2.2-softpipe-support.md` and
 `source/patches/aera-recovery-jail-software-rendering.patch`. Version 1.5.6 adds community Adreno
 825 support, tested on Onyx, while retaining the upstream Adreno 722 support
 tested on FroggerPro and existing Adreno 830 support. Video decoding remains on
